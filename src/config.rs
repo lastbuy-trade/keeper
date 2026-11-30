@@ -196,27 +196,38 @@ impl Default for Config {
 }
 impl Config {
     pub fn load(path: &Path, log_override: Option<&str>) -> Result<Self, ConfigError> {
-        Self::load_for(path, log_override, false)
+        let mut config = Self::load_base(path)?;
+        let advanced_path = path.with_file_name("keeper.advanced.toml");
+        load_advanced(&advanced_path, &mut config)?;
+        config.load_secrets()?;
+        config.apply_shared_environment()?;
+        config.apply_online_environment()?;
+        config.keypair_path = expand_home(&config.keypair_path)?;
+        config.apply_log_override(log_override);
+        config.state_dir = expand_home(&config.state_dir)?;
+        config.validate()?;
+        Ok(config)
     }
     /// Load local settings without reading secrets or requiring service configuration.
     pub fn load_local(path: &Path, log_override: Option<&str>) -> Result<Self, ConfigError> {
-        Self::load_for(path, log_override, true)
+        let mut config = Self::load_base(path)?;
+        config.apply_shared_environment()?;
+        config.apply_log_override(log_override);
+        config.state_dir = expand_home(&config.state_dir)?;
+        config.validate_local()?;
+        Ok(config)
     }
     pub fn load_profit(path: &Path, log_override: Option<&str>) -> Result<Self, ConfigError> {
         Self::load_local(path, log_override)
     }
-    fn load_for(
-        path: &Path,
-        log_override: Option<&str>,
-        profit: bool,
-    ) -> Result<Self, ConfigError> {
+    fn load_base(path: &Path) -> Result<Self, ConfigError> {
         let mut config: Self = toml::from_str(&fs::read_to_string(path)?)?;
         config.secrets_file = path.with_file_name("keeper.secrets.toml");
-        let advanced_path = path.with_file_name("keeper.advanced.toml");
-        if !profit {
-            load_advanced(&advanced_path, &mut config)?;
-        }
-        if !profit && config.secrets_file.exists() {
+        Ok(config)
+    }
+
+    fn load_secrets(&mut self) -> Result<(), ConfigError> {
+        if self.secrets_file.exists() {
             #[derive(Deserialize, Default)]
             #[serde(default, deny_unknown_fields)]
             struct Secrets {
@@ -224,72 +235,51 @@ impl Config {
                 grpc_url: Option<String>,
                 grpc_x_token: Option<String>,
             }
-            let secrets: Secrets = toml::from_str(&fs::read_to_string(&config.secrets_file)?)?;
-            config.rpc_url = secrets.rpc_url.unwrap_or_default();
-            config.grpc_url = secrets.grpc_url.unwrap_or_default();
-            config.grpc_x_token = secrets.grpc_x_token;
+            let secrets: Secrets = toml::from_str(&fs::read_to_string(&self.secrets_file)?)?;
+            self.rpc_url = secrets.rpc_url.unwrap_or_default();
+            self.grpc_url = secrets.grpc_url.unwrap_or_default();
+            self.grpc_x_token = secrets.grpc_x_token;
         }
-        macro_rules! string {
-            ($name:literal, $field:ident) => {
-                if let Some(value) = env::var_os($name) {
-                    config.$field = value
-                        .into_string()
-                        .map_err(|_| ConfigError::EnvironmentNotUtf8($name))?
-                        .into();
-                }
-            };
+        Ok(())
+    }
+
+    fn apply_shared_environment(&mut self) -> Result<(), ConfigError> {
+        env_path("KEEPER_STATE_DIR", &mut self.state_dir)?;
+        env_string("KEEPER_LOG", &mut self.log)?;
+        env_string("KEEPER_LOG_FORMAT", &mut self.log_format)
+    }
+
+    fn apply_online_environment(&mut self) -> Result<(), ConfigError> {
+        env_string("KEEPER_RPC_URL", &mut self.rpc_url)?;
+        env_string("KEEPER_GRPC_URL", &mut self.grpc_url)?;
+        env_path("KEEPER_KEYPAIR_PATH", &mut self.keypair_path)?;
+        env_number(
+            "KEEPER_PRIORITY_FEE_LAMPORTS",
+            &mut self.priority_fee_lamports,
+        )?;
+        env_number(
+            "KEEPER_MAX_PRIORITY_FEE_LAMPORTS",
+            &mut self.max_priority_fee_lamports,
+        )?;
+        env_number(
+            "KEEPER_MIN_ESTIMATED_PROFIT_LAMPORTS",
+            &mut self.min_estimated_profit_lamports,
+        )?;
+        env_number(
+            "KEEPER_GPA_INTERVAL_SECONDS",
+            &mut self.gpa_interval_seconds,
+        )?;
+        env_number("KEEPER_MAX_CURVE_FAILURES", &mut self.max_curve_failures)?;
+        if let Ok(token) = env::var("KEEPER_GRPC_X_TOKEN") {
+            self.grpc_x_token = Some(token);
         }
-        macro_rules! number {
-            ($name:literal, $field:ident) => {
-                if let Some(value) = env::var_os($name) {
-                    config.$field = value
-                        .to_str()
-                        .and_then(|v| v.parse().ok())
-                        .ok_or(ConfigError::InvalidEnvironmentNumber($name))?;
-                }
-            };
-        }
-        string!("KEEPER_STATE_DIR", state_dir);
-        string!("KEEPER_LOG", log);
-        string!("KEEPER_LOG_FORMAT", log_format);
-        if !profit {
-            if let Some(value) = env::var_os("KEEPER_RPC_URL") {
-                config.rpc_url = value
-                    .into_string()
-                    .map_err(|_| ConfigError::EnvironmentNotUtf8("KEEPER_RPC_URL"))?;
-            }
-            if let Some(value) = env::var_os("KEEPER_GRPC_URL") {
-                config.grpc_url = value
-                    .into_string()
-                    .map_err(|_| ConfigError::EnvironmentNotUtf8("KEEPER_GRPC_URL"))?;
-            }
-            string!("KEEPER_KEYPAIR_PATH", keypair_path);
-            number!("KEEPER_PRIORITY_FEE_LAMPORTS", priority_fee_lamports);
-            number!(
-                "KEEPER_MAX_PRIORITY_FEE_LAMPORTS",
-                max_priority_fee_lamports
-            );
-            number!(
-                "KEEPER_MIN_ESTIMATED_PROFIT_LAMPORTS",
-                min_estimated_profit_lamports
-            );
-            number!("KEEPER_GPA_INTERVAL_SECONDS", gpa_interval_seconds);
-            number!("KEEPER_MAX_CURVE_FAILURES", max_curve_failures);
-            if let Ok(token) = env::var("KEEPER_GRPC_X_TOKEN") {
-                config.grpc_x_token = Some(token);
-            }
-            config.keypair_path = expand_home(&config.keypair_path)?;
-        }
+        Ok(())
+    }
+
+    fn apply_log_override(&mut self, log_override: Option<&str>) {
         if let Some(log) = log_override {
-            config.log = log.to_owned();
+            self.log = log.to_owned();
         }
-        config.state_dir = expand_home(&config.state_dir)?;
-        if profit {
-            config.validate_local()?;
-        } else {
-            config.validate()?;
-        }
-        Ok(config)
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_local()?;
@@ -318,15 +308,62 @@ impl Config {
         if self.max_curve_failures == 0 {
             return Err(ConfigError::InvalidMaxCurveFailures);
         }
-        validate_advanced(
-            &self,
-            &self.secrets_file.with_file_name("keeper.advanced.toml"),
-        )?;
+        self.advanced
+            .validate(&self.secrets_file.with_file_name("keeper.advanced.toml"))?;
         Ok(())
     }
     fn validate_local(&self) -> Result<(), ConfigError> {
         if !matches!(self.log_format.as_str(), "text" | "json") {
             return Err(ConfigError::InvalidLogFormat);
+        }
+        Ok(())
+    }
+}
+
+impl AdvancedConfig {
+    fn validate(&self, path: &Path) -> Result<(), ConfigError> {
+        let values = [
+            ("rpc_timeout_seconds", self.rpc_timeout_seconds),
+            (
+                "settlement_timeout_seconds",
+                self.settlement_timeout_seconds,
+            ),
+            (
+                "pending_recovery_poll_seconds",
+                self.pending_recovery_poll_seconds,
+            ),
+            (
+                "grpc_slot_idle_timeout_seconds",
+                self.grpc_slot_idle_timeout_seconds,
+            ),
+            (
+                "scheduler_retry_initial_seconds",
+                self.scheduler_retry_initial_seconds,
+            ),
+            (
+                "scheduler_retry_max_seconds",
+                self.scheduler_retry_max_seconds,
+            ),
+        ];
+        for (field, value) in values {
+            if value == 0 || value > MAX_DURATION_SECONDS {
+                return Err(ConfigError::InvalidAdvancedDuration {
+                    path: path.to_owned(),
+                    field,
+                });
+            }
+        }
+        let max_spacing = MAX_DURATION_SECONDS * 1000;
+        if self.gpa_request_spacing_ms > max_spacing {
+            return Err(ConfigError::InvalidAdvancedSpacing {
+                path: path.to_owned(),
+                max: max_spacing,
+            });
+        }
+        if self.scheduler_retry_initial_seconds > self.scheduler_retry_max_seconds {
+            return Err(ConfigError::InvalidRetryRange {
+                path: path.to_owned(),
+            });
         }
         Ok(())
     }
@@ -388,49 +425,31 @@ fn load_advanced(path: &Path, config: &mut Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_advanced(config: &Config, path: &Path) -> Result<(), ConfigError> {
-    let values = [
-        ("rpc_timeout_seconds", config.advanced.rpc_timeout_seconds),
-        (
-            "settlement_timeout_seconds",
-            config.advanced.settlement_timeout_seconds,
-        ),
-        (
-            "pending_recovery_poll_seconds",
-            config.advanced.pending_recovery_poll_seconds,
-        ),
-        (
-            "grpc_slot_idle_timeout_seconds",
-            config.advanced.grpc_slot_idle_timeout_seconds,
-        ),
-        (
-            "scheduler_retry_initial_seconds",
-            config.advanced.scheduler_retry_initial_seconds,
-        ),
-        (
-            "scheduler_retry_max_seconds",
-            config.advanced.scheduler_retry_max_seconds,
-        ),
-    ];
-    for (field, value) in values {
-        if value == 0 || value > MAX_DURATION_SECONDS {
-            return Err(ConfigError::InvalidAdvancedDuration {
-                path: path.to_owned(),
-                field,
-            });
-        }
+fn env_string(name: &'static str, target: &mut String) -> Result<(), ConfigError> {
+    if let Some(value) = env::var_os(name) {
+        *target = value
+            .into_string()
+            .map_err(|_| ConfigError::EnvironmentNotUtf8(name))?;
     }
-    if config.advanced.gpa_request_spacing_ms > MAX_DURATION_SECONDS * 1000 {
-        return Err(ConfigError::InvalidAdvancedSpacing {
-            path: path.to_owned(),
-            max: MAX_DURATION_SECONDS * 1000,
-        });
+    Ok(())
+}
+
+fn env_path(name: &'static str, target: &mut PathBuf) -> Result<(), ConfigError> {
+    if let Some(value) = env::var_os(name) {
+        *target = value
+            .into_string()
+            .map_err(|_| ConfigError::EnvironmentNotUtf8(name))?
+            .into();
     }
-    if config.advanced.scheduler_retry_initial_seconds > config.advanced.scheduler_retry_max_seconds
-    {
-        return Err(ConfigError::InvalidRetryRange {
-            path: path.to_owned(),
-        });
+    Ok(())
+}
+
+fn env_number<T: std::str::FromStr>(name: &'static str, target: &mut T) -> Result<(), ConfigError> {
+    if let Some(value) = env::var_os(name) {
+        *target = value
+            .to_str()
+            .and_then(|raw| raw.parse().ok())
+            .ok_or(ConfigError::InvalidEnvironmentNumber(name))?;
     }
     Ok(())
 }
