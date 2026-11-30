@@ -45,6 +45,8 @@ pub enum SubmissionError {
 pub enum RecoveryResult {
     /// Inclusion cannot yet be established, or confirmed status has not finalized.
     Pending,
+    /// The initial send was acknowledged by RPC with the expected signature; inclusion remains unknown.
+    Submitted,
     /// RPC acknowledged a retransmission; inclusion remains unknown.
     Retransmitted,
     /// Finalized metadata was validated and its settlement durably written.
@@ -414,7 +416,11 @@ async fn recover_inner(
     if sent != signature {
         return Err(SubmissionError::InvalidAttempt);
     }
-    Ok(RecoveryResult::Retransmitted)
+    Ok(if initial_send {
+        RecoveryResult::Submitted
+    } else {
+        RecoveryResult::Retransmitted
+    })
 }
 
 #[cfg(test)]
