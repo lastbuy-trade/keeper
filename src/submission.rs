@@ -13,6 +13,7 @@ use solana_transaction_status_client_types::TransactionConfirmationStatus;
 use crate::{
     accounting, executor,
     ledger::{ExecutionEvidence, Ledger, LedgerError, Record, SignedAttempt},
+    pipeline::PreparedAttempt,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -227,59 +228,89 @@ pub async fn recover_attempt(
     timeout: Duration,
     allow_retransmit: bool,
 ) -> Result<RecoveryResult, SubmissionError> {
-    recover_inner(
-        rpc,
-        ledger,
-        signature_text,
-        timeout,
-        allow_retransmit,
-        false,
-    )
-    .await
+    let attempt = load_validated_attempt(ledger, signature_text)?;
+    if is_missing_durable_send_intent(ledger, signature_text) {
+        ledger.append(Record::NeverSubmitted {
+            signature: signature_text.to_owned(),
+        })?;
+        return Ok(RecoveryResult::NeverSubmitted);
+    }
+
+    match inspect_journaled_attempt(rpc, ledger, &attempt, timeout).await? {
+        InspectionOutcome::Finished(result) => Ok(result),
+        InspectionOutcome::ReadyToSend => {
+            if !allow_retransmit {
+                return Ok(RecoveryResult::Pending);
+            }
+            send_revalidated_attempt(rpc, ledger, &attempt, timeout, SendKind::Retransmission).await
+        }
+    }
 }
 
 /// Only the coordinator may use the freshly prepared result for an initial send.
 pub(crate) async fn submit_prepared(
     rpc: &RpcClient,
     ledger: &mut Ledger,
-    prepared: crate::pipeline::PreparedAttempt,
+    prepared: PreparedAttempt,
     timeout: Duration,
 ) -> Result<RecoveryResult, SubmissionError> {
-    recover_inner(
-        rpc,
-        ledger,
-        &prepared.attempt.signature,
-        timeout,
-        true,
-        true,
-    )
-    .await
+    let signature_text = prepared.attempt.signature.as_str();
+    let attempt = load_validated_attempt(ledger, signature_text)?;
+    match inspect_journaled_attempt(rpc, ledger, &attempt, timeout).await? {
+        InspectionOutcome::Finished(result) => Ok(result),
+        InspectionOutcome::ReadyToSend => {
+            send_revalidated_attempt(rpc, ledger, &attempt, timeout, SendKind::Initial).await
+        }
+    }
 }
 
-async fn recover_inner(
-    rpc: &RpcClient,
-    ledger: &mut Ledger,
+struct ValidatedAttempt {
+    journal: SignedAttempt,
+    transaction: VersionedTransaction,
+    signature: Signature,
+}
+
+enum InspectionOutcome {
+    Finished(RecoveryResult),
+    ReadyToSend,
+}
+
+enum SendKind {
+    Initial,
+    Retransmission,
+}
+
+fn load_validated_attempt(
+    ledger: &Ledger,
     signature_text: &str,
-    timeout: Duration,
-    allow_retransmit: bool,
-    initial_send: bool,
-) -> Result<RecoveryResult, SubmissionError> {
-    let attempt = ledger
+) -> Result<ValidatedAttempt, SubmissionError> {
+    let journal = ledger
         .replay
         .unresolved_attempts()
-        .find(|a| a.signature == signature_text)
+        .find(|attempt| attempt.signature == signature_text)
         .cloned()
         .ok_or(SubmissionError::InvalidAttempt)?;
-    let (tx, signature) = validate_attempt(&attempt)?;
-    if !initial_send
-        && ledger.replay.intent_protocol.contains(signature_text)
-        && !ledger.replay.send_intents.contains(signature_text)
-    {
-        ledger.append(Record::NeverSubmitted {
-            signature: signature_text.to_owned(),
-        })?;
-        return Ok(RecoveryResult::NeverSubmitted);
-    }
+    let (transaction, signature) = validate_attempt(&journal)?;
+    Ok(ValidatedAttempt {
+        journal,
+        transaction,
+        signature,
+    })
+}
+
+fn is_missing_durable_send_intent(ledger: &Ledger, signature: &str) -> bool {
+    ledger.replay.intent_protocol.contains(signature)
+        && !ledger.replay.send_intents.contains(signature)
+}
+
+async fn inspect_journaled_attempt(
+    rpc: &RpcClient,
+    ledger: &mut Ledger,
+    validated: &ValidatedAttempt,
+    timeout: Duration,
+) -> Result<InspectionOutcome, SubmissionError> {
+    let attempt = &validated.journal;
+    let signature = validated.signature;
     let genesis = tokio::time::timeout(timeout, rpc.get_genesis_hash())
         .await
         .map_err(|_| SubmissionError::Timeout)??;
@@ -288,9 +319,9 @@ async fn recover_inner(
     }
     if let Some(&(success, slot)) = ledger.replay.finalized_outcomes.get(&attempt.signature) {
         let settlement =
-            accounting::fetch_finalized_settlement(rpc, &attempt, success, slot, timeout).await?;
+            accounting::fetch_finalized_settlement(rpc, attempt, success, slot, timeout).await?;
         ledger.append(Record::FinalizedSettlement { settlement })?;
-        return Ok(RecoveryResult::Settled);
+        return Ok(InspectionOutcome::Finished(RecoveryResult::Settled));
     }
     let statuses = tokio::time::timeout(
         timeout,
@@ -311,15 +342,15 @@ async fn recover_inner(
             success: status.err.is_none(),
             slot: status.slot,
         })?;
-        return Ok(RecoveryResult::Finalized);
+        return Ok(InspectionOutcome::Finished(RecoveryResult::Finalized));
     }
     if ledger
         .replay
         .expired_unresolved
-        .contains_key(signature_text)
+        .contains_key(&attempt.signature)
     {
         if let Some(settlement) =
-            accounting::fetch_unobserved_finalized_settlement(rpc, &attempt, timeout).await?
+            accounting::fetch_unobserved_finalized_settlement(rpc, attempt, timeout).await?
         {
             ledger.append(Record::FinalizedOutcome {
                 signature: attempt.signature.clone(),
@@ -327,9 +358,9 @@ async fn recover_inner(
                 slot: settlement.slot,
             })?;
             ledger.append(Record::FinalizedSettlement { settlement })?;
-            return Ok(RecoveryResult::Settled);
+            return Ok(InspectionOutcome::Finished(RecoveryResult::Settled));
         }
-        return Ok(RecoveryResult::Pending);
+        return Ok(InspectionOutcome::Finished(RecoveryResult::Pending));
     }
     // Height and slot must describe the same finalized bank, even behind a
     // load-balanced endpoint. Separate requests could hit different backends.
@@ -340,30 +371,38 @@ async fn recover_inner(
     .await
     .map_err(|_| SubmissionError::Timeout)??;
     if finalized_epoch.block_height > attempt.last_valid_block_height {
-        if ledger.replay.intent_protocol.contains(signature_text)
-            && !ledger.replay.send_intents.contains(signature_text)
-        {
+        if is_missing_durable_send_intent(ledger, &attempt.signature) {
             ledger.append(Record::NeverSubmitted {
-                signature: signature_text.to_owned(),
+                signature: attempt.signature.clone(),
             })?;
-            return Ok(RecoveryResult::NeverSubmitted);
+            return Ok(InspectionOutcome::Finished(RecoveryResult::NeverSubmitted));
         }
         ledger.append(Record::ExpiredUnresolved {
-            signature: signature_text.to_owned(),
+            signature: attempt.signature.clone(),
             finalized_slot: finalized_epoch.absolute_slot,
         })?;
-        return Ok(RecoveryResult::ExpiredUnresolved);
+        return Ok(InspectionOutcome::Finished(
+            RecoveryResult::ExpiredUnresolved,
+        ));
     }
     if status.is_some() {
-        return Ok(RecoveryResult::Pending);
+        return Ok(InspectionOutcome::Finished(RecoveryResult::Pending));
     }
+    Ok(InspectionOutcome::ReadyToSend)
+}
+
+async fn send_revalidated_attempt(
+    rpc: &RpcClient,
+    ledger: &mut Ledger,
+    validated: &ValidatedAttempt,
+    timeout: Duration,
+    kind: SendKind,
+) -> Result<RecoveryResult, SubmissionError> {
+    let attempt = &validated.journal;
     let Some(evidence) = ledger.replay.validated_attempts.get(&attempt.signature) else {
         return Ok(RecoveryResult::Pending);
     };
-    if !allow_retransmit {
-        return Ok(RecoveryResult::Pending);
-    }
-    let VersionedMessage::V1(message) = &tx.message else {
+    let VersionedMessage::V1(message) = &validated.transaction.message else {
         return Err(SubmissionError::InvalidAttempt);
     };
     let fee = tokio::time::timeout(timeout, rpc.get_fee_for_message(message))
@@ -374,7 +413,7 @@ async fn recover_inner(
     }
     let estimate = executor::simulate_final_transaction(
         rpc,
-        &tx,
+        &validated.transaction,
         evidence.min_profit_lamports,
         evidence.account_slot,
         timeout,
@@ -403,23 +442,23 @@ async fn recover_inner(
         max_retries: Some(0),
         ..Default::default()
     };
-    if ledger.replay.intent_protocol.contains(signature_text)
-        && !ledger.replay.send_intents.contains(signature_text)
-    {
+    if is_missing_durable_send_intent(ledger, &attempt.signature) {
         ledger.append(Record::SendIntent {
-            signature: signature_text.to_owned(),
+            signature: attempt.signature.clone(),
         })?;
     }
-    let sent = tokio::time::timeout(timeout, rpc.send_transaction_with_config(&tx, config))
-        .await
-        .map_err(|_| SubmissionError::Timeout)??;
-    if sent != signature {
+    let sent = tokio::time::timeout(
+        timeout,
+        rpc.send_transaction_with_config(&validated.transaction, config),
+    )
+    .await
+    .map_err(|_| SubmissionError::Timeout)??;
+    if sent != validated.signature {
         return Err(SubmissionError::InvalidAttempt);
     }
-    Ok(if initial_send {
-        RecoveryResult::Submitted
-    } else {
-        RecoveryResult::Retransmitted
+    Ok(match kind {
+        SendKind::Initial => RecoveryResult::Submitted,
+        SendKind::Retransmission => RecoveryResult::Retransmitted,
     })
 }
 
