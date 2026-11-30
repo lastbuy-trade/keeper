@@ -3,9 +3,12 @@ use keeper::{
     config::{Cli, Command, Config, LocalOptions, Options},
     ledger,
 };
-use std::{process::ExitCode, time::Duration};
+use std::{io::Write, process::ExitCode, time::Duration};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const LAMPORTS_PER_SOL: u128 = 1_000_000_000;
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -25,7 +28,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::ResetLedger(options) => reset_ledger(options),
         Command::Profit(options) => profit(options),
         Command::Check(options) => check(options).await,
-        Command::Run(options) => run_keeper(options).await,
+        Command::Run(options) => {
+            let config = Config::load(&options.config, options.log.as_deref())?;
+            init_logger(&config)?;
+            keeper::runtime::run(config).await?;
+            Ok(())
+        }
     }
 }
 
@@ -116,18 +124,15 @@ async fn check(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn run_keeper(options: Options) -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::load(&options.config, options.log.as_deref())?;
+fn init_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut logger = env_logger::Builder::new();
     logger.parse_filters(&config.log);
     if config.log_format == "json" {
         logger.format(|buf, record| {
-            use std::io::Write;
             writeln!(buf, "{}", serde_json::json!({"level": record.level().to_string(), "message": record.args().to_string()}))
         });
     }
     logger.try_init()?;
-    keeper::runtime::run(config).await?;
     Ok(())
 }
 
@@ -144,7 +149,7 @@ fn init_config() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(PRIVATE_FILE_MODE);
         }
         let mut file = options.open(secrets)?;
         file.write_all(include_bytes!("../keeper.secrets.example.toml"))?;
@@ -174,7 +179,7 @@ fn format_sol(lamports: i128) -> String {
     let sign = if lamports < 0 { "-" } else { "" };
     format!(
         "{sign}{}.{:09}",
-        amount / 1_000_000_000,
-        amount % 1_000_000_000
+        amount / LAMPORTS_PER_SOL,
+        amount % LAMPORTS_PER_SOL
     )
 }
