@@ -13,7 +13,9 @@ use tokio::{
     sync::{mpsc, watch},
     time::Instant,
 };
-use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient, GeyserGrpcClientError};
+use yellowstone_grpc_client::{
+    ClientTlsConfig, GeyserGrpcClient, GeyserGrpcClientError, GeyserStream, SubscribeRequestSink,
+};
 use yellowstone_grpc_proto::geyser::{
     CommitmentLevel, SubscribeRequest, SubscribeRequestFilterAccounts,
     SubscribeRequestFilterAccountsFilter, SubscribeRequestFilterAccountsFilterMemcmp,
@@ -21,6 +23,11 @@ use yellowstone_grpc_proto::geyser::{
     subscribe_request_filter_accounts_filter::Filter,
     subscribe_request_filter_accounts_filter_memcmp::Data, subscribe_update::UpdateOneof,
 };
+
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+const RECONNECT_JITTER_MAX_MILLIS: u64 = 251;
+const SUBSCRIPTION_PING_ID: i32 = 0;
 
 /// Credentials must never be formatted or logged.
 pub struct MonitorConfig {
@@ -93,7 +100,7 @@ pub async fn run(
     reconcile_needed: Arc<AtomicBool>,
 ) {
     let mut last_slot: Option<u64> = None;
-    let mut delay = Duration::from_secs(1);
+    let mut delay = INITIAL_RECONNECT_DELAY;
     let mut replay = true;
     loop {
         if sender.is_closed() {
@@ -118,14 +125,14 @@ pub async fn run(
         // Retry live after a rejected or unavailable replay; a full scan provides recovery.
         replay = from_slot.is_none();
         if result {
-            delay = Duration::from_secs(1);
+            delay = INITIAL_RECONNECT_DELAY;
         }
         let jitter = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::from(d.subsec_millis()) % 251)
+            .map(|d| u64::from(d.subsec_millis()) % RECONNECT_JITTER_MAX_MILLIS)
             .unwrap_or(0);
         tokio::time::sleep(delay + Duration::from_millis(jitter)).await;
-        delay = (delay * 2).min(Duration::from_secs(30));
+        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
     }
 }
 
@@ -175,6 +182,22 @@ async fn consume(
     last_slot: &mut Option<u64>,
 ) -> bool {
     let replay_requested = from_slot.is_some();
+    let Some((client, sink, stream)) = establish_subscription(config, from_slot).await else {
+        return false;
+    };
+    reconcile_needed.store(true, Ordering::Release);
+    set_connection(connection, true);
+    let mut active = ActiveStream::new(replay_requested, config.idle_timeout, client, sink, stream);
+    active
+        .read_stream(sender, reconcile_needed, last_slot)
+        .await
+}
+
+async fn establish_subscription(
+    config: &MonitorConfig,
+    from_slot: Option<u64>,
+) -> Option<(GeyserGrpcClient, SubscribeRequestSink, GeyserStream)> {
+    let replay_requested = from_slot.is_some();
     let builder = match GeyserGrpcClient::build_from_shared(config.endpoint.clone())
         .and_then(|b| b.x_token(config.token.clone()))
         .and_then(|b| b.tls_config(ClientTlsConfig::new().with_enabled_roots()))
@@ -182,7 +205,7 @@ async fn consume(
         Ok(builder) => builder,
         Err(_) => {
             log::warn!("monitor configuration rejected; replay_requested={replay_requested}");
-            return false;
+            return None;
         }
     };
     let mut client = match tokio::time::timeout(config.idle_timeout, builder.connect()).await {
@@ -191,10 +214,10 @@ async fn consume(
             log::warn!(
                 "monitor transport connection failed or timed out; replay_requested={replay_requested}"
             );
-            return false;
+            return None;
         }
     };
-    let (mut sink, mut stream) = match tokio::time::timeout(
+    let (sink, stream) = match tokio::time::timeout(
         config.idle_timeout,
         client.subscribe_with_request(Some(subscription_request(&config.global_config, from_slot))),
     )
@@ -206,85 +229,125 @@ async fn consume(
                 "monitor subscription failed; grpc_code={:?} replay_requested={replay_requested}",
                 grpc_status_code(&error)
             );
-            return false;
+            return None;
         }
         Err(_) => {
             log::warn!("monitor subscription timed out; replay_requested={replay_requested}");
-            return false;
+            return None;
         }
     };
-    reconcile_needed.store(true, Ordering::Release);
-    set_connection(connection, true);
-    let mut progressed = false;
-    let mut progress = SlotProgress::new(config.idle_timeout, Instant::now());
-    loop {
-        if Instant::now() >= progress.deadline {
-            log::warn!(
-                "monitor confirmed slot progress stalled; replay_requested={replay_requested}"
-            );
-            return progressed;
+    Some((client, sink, stream))
+}
+
+struct ActiveStream {
+    replay_requested: bool,
+    progress: SlotProgress,
+    stream: GeyserStream,
+    sink: SubscribeRequestSink,
+    _client: GeyserGrpcClient,
+}
+
+impl ActiveStream {
+    fn new(
+        replay_requested: bool,
+        timeout: Duration,
+        client: GeyserGrpcClient,
+        sink: SubscribeRequestSink,
+        stream: GeyserStream,
+    ) -> Self {
+        Self {
+            replay_requested,
+            progress: SlotProgress::new(timeout, Instant::now()),
+            stream,
+            sink,
+            _client: client,
         }
-        let update = match tokio::time::timeout_at(progress.deadline, stream.next()).await {
-            Ok(Some(Ok(update))) => update,
-            Ok(Some(Err(status))) => {
-                log::warn!(
-                    "monitor stream failed; grpc_code={:?} replay_requested={replay_requested}",
-                    status.code()
-                );
-                return progressed;
-            }
-            Ok(None) => {
-                log::warn!("monitor stream ended; replay_requested={replay_requested}");
-                return progressed;
-            }
-            Err(_) => {
+    }
+
+    fn progressed(&self) -> bool {
+        self.progress.highest.is_some()
+    }
+
+    async fn read_stream(
+        &mut self,
+        sender: &mpsc::Sender<MonitorEvent>,
+        reconcile_needed: &AtomicBool,
+        last_slot: &mut Option<u64>,
+    ) -> bool {
+        let replay_requested = self.replay_requested;
+        loop {
+            if Instant::now() >= self.progress.deadline {
                 log::warn!(
                     "monitor confirmed slot progress stalled; replay_requested={replay_requested}"
                 );
-                return progressed;
+                return self.progressed();
             }
-        };
-        let event = match update.update_oneof {
-            Some(UpdateOneof::Ping(_)) => {
-                if !matches!(
-                    tokio::time::timeout_at(
-                        progress.deadline,
-                        sink.send(SubscribeRequest {
-                            ping: Some(SubscribeRequestPing { id: 0 }),
-                            ..Default::default()
-                        })
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
+            let update = match tokio::time::timeout_at(self.progress.deadline, self.stream.next())
+                .await
+            {
+                Ok(Some(Ok(update))) => update,
+                Ok(Some(Err(status))) => {
                     log::warn!(
-                        "monitor ping response failed or slot progress stalled; replay_requested={replay_requested}"
+                        "monitor stream failed; grpc_code={:?} replay_requested={replay_requested}",
+                        status.code()
                     );
-                    return progressed;
+                    return self.progressed();
                 }
-                continue;
-            }
-            Some(UpdateOneof::Account(account)) => Some(MonitorEvent::Account(account)),
-            Some(UpdateOneof::Slot(slot)) => {
-                progressed |= progress.observe(slot.slot, Instant::now());
-                Some(MonitorEvent::Slot(slot.slot))
-            }
-            _ => None,
-        };
-        if let Some(event) = event {
-            let slot = match &event {
-                MonitorEvent::Account(a) => a.slot,
-                MonitorEvent::Slot(slot) => *slot,
+                Ok(None) => {
+                    log::warn!("monitor stream ended; replay_requested={replay_requested}");
+                    return self.progressed();
+                }
+                Err(_) => {
+                    log::warn!(
+                        "monitor confirmed slot progress stalled; replay_requested={replay_requested}"
+                    );
+                    return self.progressed();
+                }
             };
-            match sender.try_send(event) {
-                Ok(()) => *last_slot = Some(last_slot.unwrap_or(0).max(slot)),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    log::warn!(
-                        "monitor event queue full; reconciliation required; replay_requested={replay_requested}"
-                    );
-                    reconcile_needed.store(true, Ordering::Release)
+            let event = match update.update_oneof {
+                Some(UpdateOneof::Ping(_)) => {
+                    if !matches!(
+                        tokio::time::timeout_at(
+                            self.progress.deadline,
+                            self.sink.send(SubscribeRequest {
+                                ping: Some(SubscribeRequestPing {
+                                    id: SUBSCRIPTION_PING_ID
+                                }),
+                                ..Default::default()
+                            })
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        log::warn!(
+                            "monitor ping response failed or slot progress stalled; replay_requested={replay_requested}"
+                        );
+                        return self.progressed();
+                    }
+                    continue;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return progressed,
+                Some(UpdateOneof::Account(account)) => Some(MonitorEvent::Account(account)),
+                Some(UpdateOneof::Slot(slot)) => {
+                    self.progress.observe(slot.slot, Instant::now());
+                    Some(MonitorEvent::Slot(slot.slot))
+                }
+                _ => None,
+            };
+            if let Some(event) = event {
+                let slot = match &event {
+                    MonitorEvent::Account(a) => a.slot,
+                    MonitorEvent::Slot(slot) => *slot,
+                };
+                match sender.try_send(event) {
+                    Ok(()) => *last_slot = Some(last_slot.unwrap_or(0).max(slot)),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        log::warn!(
+                            "monitor event queue full; reconciliation required; replay_requested={replay_requested}"
+                        );
+                        reconcile_needed.store(true, Ordering::Release)
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return self.progressed(),
+                }
             }
         }
     }
