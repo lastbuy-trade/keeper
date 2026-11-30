@@ -10,15 +10,24 @@ use crate::{
 use borsh::BorshDeserialize;
 use lastbuy_sdk::{
     accounts::GlobalConfig,
-    bonding_curve::constants::{ANCHOR_DISCRIMINATOR_SIZE, GLOBAL_CONFIG_DISCRIMINATOR, PROGRAM_ID},
+    bonding_curve::{
+        CurveState, CurveStatus,
+        constants::{ANCHOR_DISCRIMINATOR_SIZE, GLOBAL_CONFIG_DISCRIMINATOR, PROGRAM_ID},
+    },
     pda::derive_global_config,
 };
+use solana_hash::Hash;
 use solana_keypair::{Keypair, Signer};
+use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::{
-    api::config::{CommitmentConfig, RpcAccountInfoConfig},
+    api::{
+        client_error::Error as RpcError,
+        config::{CommitmentConfig, RpcAccountInfoConfig},
+    },
     nonblocking::rpc_client::RpcClient,
 };
+use solana_transaction::versioned::VersionedTransaction;
 use std::time::Duration;
 
 /// Resource, fee, profit and expiry limits supplied by the caller.
@@ -43,7 +52,7 @@ pub enum PipelineError {
     #[error("RPC request timed out")]
     Timeout,
     #[error("RPC request failed")]
-    Rpc(#[from] solana_rpc_client::api::client_error::Error),
+    Rpc(#[from] RpcError),
     #[error("RPC genesis does not match the ledger")]
     WrongCluster,
     #[error("payer does not match the ledger")]
@@ -80,6 +89,171 @@ pub struct PreparedAttempt {
     pub attempt: SignedAttempt,
     pub estimate: SimulationEstimate,
     pub account_slot: u64,
+}
+
+struct ConfirmedSnapshot {
+    slot: u64,
+    state: CurveState,
+    config: GlobalConfig,
+    payer_balance: u64,
+}
+
+impl ConfirmedSnapshot {
+    async fn fetch(
+        rpc: &RpcClient,
+        payer: Pubkey,
+        curve: Pubkey,
+        triggering_slot: u64,
+        timeout: Duration,
+    ) -> Result<Self, PipelineError> {
+        let global = derive_global_config().0;
+        let account_config = RpcAccountInfoConfig {
+            encoding: Some(
+                serde_json::from_value(serde_json::json!("base64"))
+                    .map_err(|_| PipelineError::InvalidAccountData("request encoding"))?,
+            ),
+            commitment: Some(CommitmentConfig::confirmed()),
+            // Use a bank at least as recent as the Yellowstone/reconciliation candidate.
+            min_context_slot: Some(triggering_slot),
+            ..Default::default()
+        };
+        let accounts = tokio::time::timeout(
+            timeout,
+            rpc.get_multiple_ui_accounts_with_config(&[curve, global, payer], account_config),
+        )
+        .await
+        .map_err(|_| PipelineError::Timeout)??;
+        if accounts.context.slot < triggering_slot {
+            return Err(PipelineError::StaleContext);
+        }
+        let [curve_account, config_account, payer_account] = accounts.value.as_slice() else {
+            return Err(PipelineError::InvalidAccountData("account list"));
+        };
+        let curve_account = curve_account
+            .as_ref()
+            .ok_or(PipelineError::MissingAccount("curve"))?;
+        let curve_account = curve_account
+            .to_account()
+            .ok_or(PipelineError::InvalidAccountData("curve"))?;
+        let state = chain::decode_curve(&curve, &curve_account.owner, &curve_account.data)?;
+        if state.status == CurveStatus::Migrated {
+            return Err(PipelineError::AlreadyMigrated(accounts.context.slot));
+        }
+        let config_account = config_account
+            .as_ref()
+            .ok_or(PipelineError::MissingAccount("global config"))?;
+        let payer_account = payer_account
+            .as_ref()
+            .ok_or(PipelineError::MissingAccount("payer"))?;
+        let config_account = config_account
+            .to_account()
+            .ok_or(PipelineError::InvalidAccountData("global config"))?;
+        let payer_account = payer_account
+            .to_account()
+            .ok_or(PipelineError::InvalidAccountData("payer"))?;
+        let (discriminator, mut data) = config_account
+            .data
+            .split_at_checked(ANCHOR_DISCRIMINATOR_SIZE)
+            .ok_or(PipelineError::GlobalConfig)?;
+        if config_account.owner != PROGRAM_ID || discriminator != GLOBAL_CONFIG_DISCRIMINATOR {
+            return Err(PipelineError::GlobalConfig);
+        }
+        let config =
+            GlobalConfig::deserialize(&mut data).map_err(|_| PipelineError::GlobalConfig)?;
+        Ok(Self {
+            slot: accounts.context.slot,
+            state,
+            config,
+            payer_balance: payer_account.lamports,
+        })
+    }
+}
+
+struct MeasuredPreparation {
+    transaction: VersionedTransaction,
+    estimate: SimulationEstimate,
+    resources: ResourcePolicy,
+    fee: u64,
+    height: u64,
+    blockhash: Hash,
+    last_valid_block_height: u64,
+}
+
+impl MeasuredPreparation {
+    async fn prepare(
+        rpc: &RpcClient,
+        payer: &Keypair,
+        curve: Pubkey,
+        snapshot: &ConfirmedSnapshot,
+        policy: ValidatedPolicy,
+        timeout: Duration,
+    ) -> Result<Self, PipelineError> {
+        let (blockhash, last_valid_block_height) = tokio::time::timeout(
+            timeout,
+            rpc.get_latest_blockhash_with_commitment(CommitmentConfig::confirmed()),
+        )
+        .await
+        .map_err(|_| PipelineError::Timeout)??;
+        let instructions = transaction::build_instruction_plan(
+            payer.pubkey(),
+            curve,
+            &snapshot.state,
+            &snapshot.config,
+        )?;
+        // The probe uses the validated policy ceilings and is never persisted.
+        let probe = transaction::sign_transaction(
+            &instructions,
+            payer,
+            blockhash,
+            probe_resources(&policy)?,
+        )?;
+        let measured =
+            executor::simulate_final_transaction(rpc, &probe, i128::MIN, snapshot.slot, timeout)
+                .await?;
+        let resources = measured_resources(&policy, measured)?;
+        let final_policy = ValidatedPolicy {
+            resources,
+            ..policy
+        };
+        let transaction =
+            transaction::sign_transaction(&instructions, payer, blockhash, resources)?;
+        let VersionedMessage::V1(message) = &transaction.message else {
+            return Err(PipelineError::Serialize);
+        };
+        let fee = tokio::time::timeout(timeout, rpc.get_fee_for_message(message))
+            .await
+            .map_err(|_| PipelineError::Timeout)??;
+        check_fee(&final_policy, fee)?;
+        let estimate = executor::simulate_final_transaction(
+            rpc,
+            &transaction,
+            final_policy.min_profit_lamports,
+            snapshot.slot,
+            timeout,
+        )
+        .await?;
+        let height = tokio::time::timeout(
+            timeout,
+            rpc.get_block_height_with_commitment(CommitmentConfig::confirmed()),
+        )
+        .await
+        .map_err(|_| PipelineError::Timeout)??;
+        check_expiry(
+            last_valid_block_height,
+            height,
+            policy.min_block_heights_remaining,
+        )?;
+        check_estimate(&final_policy, estimate)?;
+        Ok(Self {
+            transaction,
+            estimate,
+            resources,
+            fee,
+            height,
+            blockhash,
+            last_valid_block_height,
+        })
+    }
 }
 
 fn validate_policy(policy: Option<ValidatedPolicy>) -> Result<ValidatedPolicy, PipelineError> {
@@ -177,7 +351,7 @@ fn check_expiry(
     Ok(())
 }
 
-/// Fetch finalized curve, global configuration and payer in one RPC snapshot, sign and
+/// Fetch confirmed curve, global configuration and payer in one RPC snapshot, sign and
 /// simulate the exact bytes, then fsync the attempt before returning it. The caller is
 /// responsible for supplying an evidence-backed policy and for freshness at send time.
 pub async fn prepare_attempt(
@@ -196,114 +370,16 @@ pub async fn prepare_attempt(
     let genesis = tokio::time::timeout(timeout, rpc.get_genesis_hash())
         .await
         .map_err(|_| PipelineError::Timeout)??;
-    if genesis.to_string() != ledger.replay.genesis_hash {
+    let genesis = genesis.to_string();
+    if genesis != ledger.replay.genesis_hash {
         return Err(PipelineError::WrongCluster);
     }
-    let global = derive_global_config().0;
-    let account_config = RpcAccountInfoConfig {
-        encoding: Some(
-            serde_json::from_value(serde_json::json!("base64"))
-                .map_err(|_| PipelineError::InvalidAccountData("request encoding"))?,
-        ),
-        commitment: Some(CommitmentConfig::confirmed()),
-        // Use a bank at least as recent as the Yellowstone/reconciliation candidate.
-        min_context_slot: Some(triggering_slot),
-        ..Default::default()
-    };
-    let accounts = tokio::time::timeout(
-        timeout,
-        rpc.get_multiple_ui_accounts_with_config(&[curve, global, payer.pubkey()], account_config),
-    )
-    .await
-    .map_err(|_| PipelineError::Timeout)??;
-    if accounts.context.slot < triggering_slot {
-        return Err(PipelineError::StaleContext);
-    }
-    let [curve_account, config_account, payer_account] = accounts.value.as_slice() else {
-        return Err(PipelineError::InvalidAccountData("account list"));
-    };
-    let curve_account = curve_account
-        .as_ref()
-        .ok_or(PipelineError::MissingAccount("curve"))?;
-    let curve_account = curve_account
-        .to_account()
-        .ok_or(PipelineError::InvalidAccountData("curve"))?;
-    let state = chain::decode_curve(&curve, &curve_account.owner, &curve_account.data)?;
-    if state.status == lastbuy_sdk::bonding_curve::CurveStatus::Migrated {
-        return Err(PipelineError::AlreadyMigrated(accounts.context.slot));
-    }
-    let config_account = config_account
-        .as_ref()
-        .ok_or(PipelineError::MissingAccount("global config"))?;
-    let payer_account = payer_account
-        .as_ref()
-        .ok_or(PipelineError::MissingAccount("payer"))?;
-    let config_account = config_account
-        .to_account()
-        .ok_or(PipelineError::InvalidAccountData("global config"))?;
-    let payer_account = payer_account
-        .to_account()
-        .ok_or(PipelineError::InvalidAccountData("payer"))?;
-    let (discriminator, mut data) = config_account
-        .data
-        .split_at_checked(ANCHOR_DISCRIMINATOR_SIZE)
-        .ok_or(PipelineError::GlobalConfig)?;
-    if config_account.owner != PROGRAM_ID || discriminator != GLOBAL_CONFIG_DISCRIMINATOR {
-        return Err(PipelineError::GlobalConfig);
-    }
-    let config = GlobalConfig::deserialize(&mut data).map_err(|_| PipelineError::GlobalConfig)?;
-    let (blockhash, last_valid_block_height) = tokio::time::timeout(
-        timeout,
-        rpc.get_latest_blockhash_with_commitment(CommitmentConfig::confirmed()),
-    )
-    .await
-    .map_err(|_| PipelineError::Timeout)??;
-    let instructions = transaction::build_instruction_plan(payer.pubkey(), curve, &state, &config)?;
-    // The first simulation uses the explicit policy ceilings. Its transaction is never persisted.
-    let probe =
-        transaction::sign_transaction(&instructions, payer, blockhash, probe_resources(&policy)?)?;
-    let measured = executor::simulate_final_transaction(
-        rpc,
-        &probe,
-        i128::MIN,
-        accounts.context.slot,
-        timeout,
-    )
-    .await?;
-    let final_resources = measured_resources(&policy, measured)?;
-    let final_policy = ValidatedPolicy {
-        resources: final_resources,
-        ..policy
-    };
-    let tx = transaction::sign_transaction(&instructions, payer, blockhash, final_resources)?;
-    let solana_message::VersionedMessage::V1(message) = &tx.message else {
-        return Err(PipelineError::Serialize);
-    };
-    let fee = tokio::time::timeout(timeout, rpc.get_fee_for_message(message))
-        .await
-        .map_err(|_| PipelineError::Timeout)??;
-    check_fee(&final_policy, fee)?;
-    let estimate = executor::simulate_final_transaction(
-        rpc,
-        &tx,
-        final_policy.min_profit_lamports,
-        accounts.context.slot,
-        timeout,
-    )
-    .await?;
-    let height = tokio::time::timeout(
-        timeout,
-        rpc.get_block_height_with_commitment(CommitmentConfig::confirmed()),
-    )
-    .await
-    .map_err(|_| PipelineError::Timeout)??;
-    check_expiry(
-        last_valid_block_height,
-        height,
-        policy.min_block_heights_remaining,
-    )?;
-    check_estimate(&final_policy, estimate)?;
-    let signature = tx
+    let snapshot =
+        ConfirmedSnapshot::fetch(rpc, payer.pubkey(), curve, triggering_slot, timeout).await?;
+    let prepared =
+        MeasuredPreparation::prepare(rpc, payer, curve, &snapshot, policy, timeout).await?;
+    let signature = prepared
+        .transaction
         .signatures
         .first()
         .ok_or(PipelineError::Serialize)?
@@ -311,20 +387,23 @@ pub async fn prepare_attempt(
     let attempt = SignedAttempt {
         signature: signature.clone(),
         curve: curve.to_string(),
-        mint: state.mint.to_string(),
+        mint: snapshot.state.mint.to_string(),
         payer: payer.pubkey().to_string(),
-        genesis_hash: genesis.to_string(),
-        blockhash: blockhash.to_string(),
-        last_valid_block_height,
-        signed_bytes: wincode::serialize(&tx).map_err(|_| PipelineError::Serialize)?,
+        genesis_hash: genesis,
+        blockhash: prepared.blockhash.to_string(),
+        last_valid_block_height: prepared.last_valid_block_height,
+        signed_bytes: wincode::serialize(&prepared.transaction)
+            .map_err(|_| PipelineError::Serialize)?,
         attempt_id: signature,
-        compute_unit_limit: u64::from(final_resources.compute_unit_limit),
-        loaded_accounts_data_size_limit: u64::from(final_resources.loaded_accounts_data_size_limit),
-        priority_fee_lamports: final_resources.priority_fee_lamports,
+        compute_unit_limit: u64::from(prepared.resources.compute_unit_limit),
+        loaded_accounts_data_size_limit: u64::from(
+            prepared.resources.loaded_accounts_data_size_limit,
+        ),
+        priority_fee_lamports: prepared.resources.priority_fee_lamports,
     };
     let evidence = ExecutionEvidence {
         min_profit_lamports: policy.min_profit_lamports,
-        simulated_delta_lamports: estimate.payer_delta_lamports,
+        simulated_delta_lamports: prepared.estimate.payer_delta_lamports,
         policy_compute_unit_limit: policy.resources.compute_unit_limit,
         policy_loaded_accounts_data_size_limit: policy.resources.loaded_accounts_data_size_limit,
         priority_fee_lamports: policy.resources.priority_fee_lamports,
@@ -333,18 +412,18 @@ pub async fn prepare_attempt(
         max_loaded_accounts_data_size: policy.max_loaded_accounts_data_size,
         max_total_fee_lamports: policy.max_total_fee_lamports,
         min_block_heights_remaining: policy.min_block_heights_remaining,
-        simulated_units: estimate.units_consumed,
-        simulated_loaded_bytes: estimate.loaded_accounts_data_size,
-        quoted_fee_lamports: fee,
-        payer_balance: payer_account.lamports,
-        account_slot: accounts.context.slot,
-        checked_block_height: height,
+        simulated_units: prepared.estimate.units_consumed,
+        simulated_loaded_bytes: prepared.estimate.loaded_accounts_data_size,
+        quoted_fee_lamports: prepared.fee,
+        payer_balance: snapshot.payer_balance,
+        account_slot: snapshot.slot,
+        checked_block_height: prepared.height,
     };
     submission::persist_validated_attempt(ledger, attempt.clone(), evidence)?;
     Ok(PreparedAttempt {
         attempt,
-        estimate,
-        account_slot: accounts.context.slot,
+        estimate: prepared.estimate,
+        account_slot: snapshot.slot,
     })
 }
 
